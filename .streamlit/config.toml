@@ -1,0 +1,8 @@
+[server]
+maxUploadSize = 25        # MB per file; plenty for journal articles
+
+[client]
+toolbarMode = "minimal"   # hide developer menu items from visitors
+
+[browser]
+gatherUsageStats = false
