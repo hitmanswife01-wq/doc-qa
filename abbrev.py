@@ -58,6 +58,8 @@ def _valid_short(sf: str) -> bool:
         return False                               # skip ordinary words like "(Table)"
     if re.search(r"\d{4}", sf):                    # years in citations
         return False
+    if any(re.fullmatch(r"[A-Z][a-z]{2,}", w) for w in sf.split()):
+        return False                               # names like "(P. Sadorsky)"
     return True
 
 
@@ -87,6 +89,11 @@ def rule_based(text: str) -> list[tuple[str, str]]:
     for m in _PAREN.finditer(text):
         sf = m.group(1).strip()
         sf = re.split(r"[;,]\s", sf)[0].strip()   # "(WDC; see below)" -> "WDC"
+        sf = re.sub(r"[’']s?$", "", sf)            # "(SEC’s)" -> "SEC"
+        trailing = None
+        parts = sf.split()
+        if len(parts) == 2 and parts[1].islower():  # "(IPC codes)" -> "IPC"
+            sf, trailing = parts[0], parts[1]
         if not _valid_short(sf):
             continue
         before = text[max(0, m.start() - 200) : m.start()]
@@ -94,7 +101,10 @@ def rule_based(text: str) -> list[tuple[str, str]]:
         words = before.split()
         n = min(len(sf) + 5, len(sf) * 2)
         lf = _best_long_form(sf, " ".join(words[-n:]))
-        if lf:
+        if lf and "@" not in lf:
+            lf = re.sub(r"[’']s$", "", lf)       # "Commission’s" -> "Commission"
+            if trailing and lf.lower().endswith(" " + trailing):
+                lf = lf[: -len(trailing) - 1]    # "... Classification codes" -> "... Classification"
             pairs.append((sf, lf))
     return pairs
 
@@ -153,9 +163,23 @@ def llm_pass(
     return pairs
 
 
+def _plausible(abbr: str, term: str) -> bool:
+    """Reject variable symbols, table labels and expansions that don't fit the letters."""
+    letters = [c.lower() for c in abbr if c.isalnum()]
+    if sum(c.isalpha() for c in abbr) < 2 or not any(c.isupper() for c in abbr):
+        return False                               # "E", "p*": math symbols, not abbreviations
+    words = term.split()
+    if len(words) > max(6, 2 * len(letters) + 2):
+        return False                               # a description, not an expansion
+    initials = Counter(w[0].lower() for w in re.split(r"[\s\-–—/]+", term) if w)
+    hits = sum(min(n, initials[c]) for c, n in Counter(letters).items())
+    return hits * 2 >= len(letters)               # "technology sector" can't be TMT
+
+
 def _grounded(abbr: str, term: str, norm_text: str, raw_text: str) -> bool:
     """Keep an LLM pair only if both parts appear in the article."""
-    if not re.search(r"(?<![A-Za-z0-9])" + re.escape(abbr) + r"(?![A-Za-z0-9])", raw_text):
+    spaced = r"\s?".join(re.escape(c) for c in abbr)   # PDFs sometimes split "VAR" as "V AR"
+    if not re.search(r"(?<![A-Za-z0-9])" + spaced + r"(?![A-Za-z0-9])", raw_text):
         return False
     return bool(_norm(term)) and _norm(term) in norm_text and _norm(term) != _norm(abbr)
 
@@ -177,16 +201,18 @@ def _singular(abbr: str, term: str) -> tuple[str, str]:
     return abbr, term
 
 
-def _tidy_term(term: str) -> str:
+def _tidy_term(term: str, text: str = "") -> str:
     term = re.sub(r"\s+", " ", term).strip(" ,;:-\"'“”")
     term = re.sub(r"^(the|a|an|and|of|our|its|their|this|these)\s+", "", term, flags=re.I)
+    term = re.sub(r"^\S+[’']s\s+(?=\S+\s+\S+)", "", term)   # "China’s State ..." -> "State ..."
     words = term.split()
-    content = [w for w in words if len(w) > 3]
-    title_case = content and all(w[0].isupper() for w in content)
-    # Lower-case a sentence-initial capital ("Age of organization"), but keep
-    # proper names ("Patent Cooperation Treaty") and acronyms inside terms.
-    if words and not title_case and re.fullmatch(r"[A-Z][a-z]+", words[0]):
-        words[0] = words[0].lower()
+    # Lower-case a sentence-initial capital ("Age of organization" -> "age of
+    # organization") only when the article also writes the term in lower case;
+    # otherwise it's a proper name ("London Interbank ...", "Lagrange multiplier").
+    proper_name = any(w[0].isupper() for w in words[1:])   # "Securities and Exchange Commission"
+    if words and not proper_name and re.fullmatch(r"[A-Z][a-z]+", words[0]):
+        if not text or re.search(r"\b" + re.escape(words[0].lower()) + r"\b", text):
+            words[0] = words[0].lower()
     return " ".join(words)
 
 
@@ -204,18 +230,26 @@ def build_index(
     if ask is not None:
         llm_pairs = [
             p for p in llm_pass(chunks or [flat], ask, progress)
-            if _grounded(p[0], p[1], norm_text, flat)
+            if _plausible(p[0], p[1]) and _grounded(p[0], p[1], norm_text, flat)
         ]
     rule_pairs = rule_based(flat)
 
     found: dict[str, dict] = defaultdict(lambda: {"terms": Counter(), "src": set()})
     for src, pairs in (("LLM", llm_pairs), ("rule", rule_pairs)):
         for a, t in pairs:
-            a, t = _singular(a.strip(), _tidy_term(t))
+            a, t = _singular(a.strip(), _tidy_term(t, flat))
             if not t:
                 continue
             found[a]["terms"][t] += 1
             found[a]["src"].add(src)
+
+    # Merge PDF spacing artefacts ("V AR") into the unspaced form the LLM gave ("VAR").
+    for a in [k for k in found if " " in k]:
+        joined = a.replace(" ", "")
+        if joined in found:
+            found[joined]["terms"].update(found[a]["terms"])
+            found[joined]["src"] |= found[a]["src"]
+            del found[a]
 
     rows = []
     for a, info in found.items():
