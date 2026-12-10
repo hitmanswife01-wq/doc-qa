@@ -246,6 +246,10 @@ def build_index(
     # Merge PDF spacing artefacts ("V AR") into the unspaced form the LLM gave ("VAR").
     for a in [k for k in found if " " in k]:
         joined = a.replace(" ", "")
+        head, _, tail = a.partition(" ")
+        if tail.islower() and head in found:      # "IPC codes" duplicates "IPC"
+            del found[a]
+            continue
         if joined in found:
             found[joined]["terms"].update(found[a]["terms"])
             found[joined]["src"] |= found[a]["src"]
@@ -253,8 +257,15 @@ def build_index(
 
     rows = []
     for a, info in found.items():
-        # Most common wording wins; on ties prefer the longest (most complete) one.
-        term = max(info["terms"].items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+        # Most common wording wins; on ties prefer the tightest one
+        # ("London Interbank offer rate" over "six-month London Interbank offer rate").
+        best = max(info["terms"].values())
+        tied = sorted((t for t, n in info["terms"].items() if n == best), key=len)
+        term = tied[0]
+        for longer in tied[1:]:                    # keep a capitalised name prefix:
+            prefix = longer[: -len(term)].strip()  # "National" + "Natural Science ..."
+            if longer.endswith(" " + term) and prefix[:1].isupper():
+                term = longer
         src = "both" if len(info["src"]) == 2 else next(iter(info["src"]))
         rows.append((a, term, src))
     return sorted(rows, key=lambda r: r[0].lower())
